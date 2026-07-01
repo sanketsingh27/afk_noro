@@ -16,19 +16,17 @@ uv run adws/health_check.py <issue_number>
 This script performs comprehensive health checks:
 1. Validates all required environment variables
 2. Checks git repository configuration
-3. Tests Claude Code CLI functionality
+3. Tests OMP runtime functionality
 4. Returns structured results
 """
 
 import os
 import sys
-import json
 import subprocess
-import tempfile
 from typing import Dict, List, Optional, Any
 from datetime import datetime
-from pathlib import Path
 import argparse
+import re
 
 from dotenv import load_dotenv
 from pydantic import BaseModel
@@ -37,7 +35,9 @@ from pydantic import BaseModel
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import git repo functions from github module
+from adw_modules.data_types import AgentPromptRequest
 from adw_modules.github import get_repo_url, extract_repo_path, make_issue_comment
+from adw_modules.omp_runner import run_omp_rpc
 from adw_modules.utils import get_safe_subprocess_env
 
 # Load environment variables
@@ -63,15 +63,23 @@ class HealthCheckResult(BaseModel):
     errors: List[str] = []
 
 
-def check_env_vars() -> CheckResult:
-    """Check required environment variables."""
-    required_vars = {
-        "ANTHROPIC_API_KEY": "Anthropic API Key for Claude Code",
-        "CLAUDE_CODE_PATH": "Path to Claude Code CLI (defaults to 'claude')",
-    }
 
+def sanitize_repo_url(repo_url: str) -> str:
+    """Hide credentials embedded in git remote URLs before printing health output."""
+    return re.sub(r"(https?://)[^/@]+@", r"\1<credentials>@", repo_url)
+
+def check_env_vars() -> CheckResult:
+    """Report environment variables without enforcing provider credentials."""
     optional_vars = {
-        "GITHUB_PAT": "(Optional) GitHub Personal Access Token - only needed if you want ADW to use a different GitHub account than 'gh auth login'",
+        "OMP_PATH": "(Optional) OMP runtime path - defaults to 'omp' on PATH",
+        "OPENAI_CODEX_OAUTH_TOKEN": "(Optional) Codex OAuth token for OMP",
+        "OPENAI_API_KEY": "(Optional) OpenAI API fallback for OMP",
+        "ANTHROPIC_API_KEY": "(Optional) Anthropic API fallback for OMP",
+        "OPENROUTER_API_KEY": "(Optional) OpenRouter API fallback for OMP",
+        "PI_CODEX_WEBSOCKET": "(Optional) Enable/use Codex websocket transport",
+        "PI_CODEX_DEBUG": "(Optional) Enable Codex debug logging",
+        "PI_OPENAI_STATEFUL": "(Optional) Enable stateful OpenAI behavior",
+        "GITHUB_PAT": "(Optional) GitHub Personal Access Token for overriding 'gh auth login'",
         "E2B_API_KEY": "(Optional) E2B API Key for sandbox environments",
         "CLOUDFLARED_TUNNEL_TOKEN": "(Optional) Cloudflare tunnel token for webhook exposure",
         "CLOUDFLARE_ACCOUNT_ID": "(Optional) Cloudflare account ID for R2 screenshot uploads",
@@ -81,31 +89,17 @@ def check_env_vars() -> CheckResult:
         "CLOUDFLARE_R2_PUBLIC_DOMAIN": "(Optional) Custom domain for public R2 access",
     }
 
-    missing_required = []
-    missing_optional = []
-
-    # Check required vars
-    for var, desc in required_vars.items():
-        if not os.getenv(var):
-            if var == "CLAUDE_CODE_PATH":
-                # This has a default, so not critical
-                continue
-            missing_required.append(f"{var} ({desc})")
-
-    # Check optional vars
-    for var, desc in optional_vars.items():
-        if not os.getenv(var):
-            missing_optional.append(f"{var} ({desc})")
-
-    success = len(missing_required) == 0
+    missing_optional = [
+        f"{var} ({desc})" for var, desc in optional_vars.items() if not os.getenv(var)
+    ]
 
     return CheckResult(
-        success=success,
-        error="Missing required environment variables" if not success else None,
+        success=True,
         details={
-            "missing_required": missing_required,
+            "missing_required": [],
             "missing_optional": missing_optional,
-            "claude_code_path": os.getenv("CLAUDE_CODE_PATH", "claude"),
+            "omp_path": os.getenv("OMP_PATH", "omp"),
+            "real_omp_tests": os.getenv("ADW_RUN_REAL_OMP_TESTS") == "1",
         },
     )
 
@@ -115,7 +109,8 @@ def check_git_repo() -> CheckResult:
     try:
         # Get repo URL using the github module function
         repo_url = get_repo_url()
-        repo_path = extract_repo_path(repo_url)
+        safe_repo_url = sanitize_repo_url(repo_url)
+        repo_path = extract_repo_path(safe_repo_url)
 
         # Check if still using disler's repo
         is_disler_repo = "disler" in repo_path.lower()
@@ -128,7 +123,7 @@ def check_git_repo() -> CheckResult:
                 else None
             ),
             details={
-                "repo_url": repo_url,
+                "repo_url": safe_repo_url,
                 "repo_path": repo_path,
                 "is_disler_repo": is_disler_repo,
             },
@@ -137,103 +132,92 @@ def check_git_repo() -> CheckResult:
         return CheckResult(success=False, error=str(e))
 
 
-def check_claude_code() -> CheckResult:
-    """Test Claude Code CLI functionality."""
-    claude_path = os.getenv("CLAUDE_CODE_PATH", "claude")
+def check_omp_runtime() -> CheckResult:
+    """Test OMP runtime availability and optionally run a real RPC prompt."""
+    omp_path = os.getenv("OMP_PATH", "omp")
+    env = get_safe_subprocess_env()
 
-    # First check if Claude Code is installed
     try:
-        result = subprocess.run(
-            [claude_path, "--version"], capture_output=True, text=True
+        version_result = subprocess.run(
+            [omp_path, "--version"], capture_output=True, text=True, env=env
         )
-        if result.returncode != 0:
+        if version_result.returncode != 0:
             return CheckResult(
                 success=False,
-                error=f"Claude Code CLI not functional at '{claude_path}'",
+                error=f"OMP runtime not functional at '{omp_path}': {version_result.stderr}",
             )
     except FileNotFoundError:
         return CheckResult(
             success=False,
-            error=f"Claude Code CLI not found at '{claude_path}'. Please install or set CLAUDE_CODE_PATH correctly.",
+            error=f"OMP runtime not found at '{omp_path}'. Install OMP or set OMP_PATH correctly.",
+        )
+    except OSError as e:
+        return CheckResult(
+            success=False,
+            error=f"OMP runtime at '{omp_path}' could not be executed: {e}",
         )
 
-    # Test with a simple prompt
-    test_prompt = "What is 2+2? Just respond with the number, nothing else."
+    version = (version_result.stdout or version_result.stderr).strip()
+    details = {
+        "omp_path": omp_path,
+        "version": version,
+        "real_prompt_test": os.getenv("ADW_RUN_REAL_OMP_TESTS") == "1",
+    }
 
-    # Prepare environment with filtered variables
-    env = get_safe_subprocess_env()
+    if os.getenv("ADW_RUN_REAL_OMP_TESTS") != "1":
+        details["prompt_skipped_reason"] = (
+            "Set ADW_RUN_REAL_OMP_TESTS=1 to run an OMP RPC prompt smoke test"
+        )
+        return CheckResult(success=True, details=details)
 
     try:
-        # Create temporary file for output
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".jsonl", delete=False
-        ) as tmp:
-            output_file = tmp.name
-
-        # Run Claude Code
-        cmd = [
-            claude_path,
-            "-p",
-            test_prompt,
-            "--model",
-            "claude-3-5-haiku-20241022",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--dangerously-skip-permissions",
-        ]
-
-        with open(output_file, "w") as f:
-            result = subprocess.run(
-                cmd, stdout=f, stderr=subprocess.PIPE, text=True, env=env, timeout=30
-            )
-
-        if result.returncode != 0:
-            return CheckResult(
-                success=False, error=f"Claude Code test failed: {result.stderr}"
-            )
-
-        # Parse output to verify it worked
-        claude_responded = False
-        response_text = ""
-
-        try:
-            with open(output_file, "r") as f:
-                for line in f:
-                    if line.strip():
-                        msg = json.loads(line)
-                        if msg.get("type") == "result":
-                            claude_responded = True
-                            response_text = msg.get("result", "")
-                            break
-        finally:
-            # Clean up temp file
-            if os.path.exists(output_file):
-                os.unlink(output_file)
-
-        return CheckResult(
-            success=claude_responded,
-            details={
-                "test_passed": "4" in response_text,
-                "response": response_text[:100] if response_text else "No response",
-            },
+        response = run_omp_rpc(
+            AgentPromptRequest(
+                prompt="What is 2+2? Just respond with the number, nothing else.",
+                adw_id="health_check",
+                agent_name="omp_runtime",
+                output_file=os.devnull,
+                working_dir=os.getcwd(),
+            ),
+            timeout_seconds=60,
         )
-
-    except subprocess.TimeoutExpired:
+        response_text = response.output or ""
+        details.update(
+            {
+                "test_passed": response.success and "4" in response_text,
+                "response": response_text[:100] if response_text else "No response",
+            }
+        )
         return CheckResult(
-            success=False, error="Claude Code test timed out after 30 seconds"
+            success=response.success,
+            error=None if response.success else response.output,
+            details=details,
+        )
+    except TimeoutError:
+        return CheckResult(
+            success=False,
+            error="OMP RPC test timed out after 60 seconds",
+            details=details,
         )
     except Exception as e:
-        return CheckResult(success=False, error=f"Claude Code test error: {str(e)}")
+        return CheckResult(
+            success=False,
+            error=f"OMP RPC test error: {str(e)}",
+            details=details,
+        )
 
 
 def check_github_cli() -> CheckResult:
-    """Check if GitHub CLI is installed and authenticated."""
+    """Report GitHub CLI availability without blocking local OMP health checks."""
     try:
         # Check if gh is installed
         result = subprocess.run(["gh", "--version"], capture_output=True, text=True)
         if result.returncode != 0:
-            return CheckResult(success=False, error="GitHub CLI (gh) is not installed")
+            return CheckResult(
+                success=True,
+                warning="GitHub CLI (gh) is not installed; GitHub-backed workflows will fail until installed.",
+                details={"installed": False, "authenticated": False},
+            )
 
         # Check authentication status with filtered environment
         env = get_safe_subprocess_env()
@@ -245,16 +229,16 @@ def check_github_cli() -> CheckResult:
         authenticated = result.returncode == 0
 
         return CheckResult(
-            success=authenticated,
-            error="GitHub CLI not authenticated" if not authenticated else None,
+            success=True,
+            warning="GitHub CLI not authenticated" if not authenticated else None,
             details={"installed": True, "authenticated": authenticated},
         )
 
     except FileNotFoundError:
         return CheckResult(
-            success=False,
-            error="GitHub CLI (gh) is not installed. Install with: brew install gh",
-            details={"installed": False},
+            success=True,
+            warning="GitHub CLI (gh) is not installed. Install with: brew install gh",
+            details={"installed": False, "authenticated": False},
         )
 
 
@@ -291,24 +275,17 @@ def run_health_check() -> HealthCheckResult:
     # Check GitHub CLI
     gh_check = check_github_cli()
     result.checks["github_cli"] = gh_check
-    if not gh_check.success:
-        result.success = False
-        if gh_check.error:
-            result.errors.append(gh_check.error)
+    if gh_check.warning:
+        result.warnings.append(gh_check.warning)
 
-    # Check Claude Code - only if we have the API key
-    if os.getenv("ANTHROPIC_API_KEY"):
-        claude_check = check_claude_code()
-        result.checks["claude_code"] = claude_check
-        if not claude_check.success:
-            result.success = False
-            if claude_check.error:
-                result.errors.append(claude_check.error)
-    else:
-        result.checks["claude_code"] = CheckResult(
-            success=False,
-            details={"skipped": True, "reason": "ANTHROPIC_API_KEY not set"},
-        )
+    # Check OMP runtime. Real prompt smoke tests are opt-in because they require
+    # provider credentials and may spend tokens.
+    omp_check = check_omp_runtime()
+    result.checks["omp_runtime"] = omp_check
+    if not omp_check.success:
+        result.success = False
+        if omp_check.error:
+            result.errors.append(omp_check.error)
 
     return result
 
@@ -370,8 +347,8 @@ def main():
     # Print next steps
     if not result.success:
         print("\n📝 Next Steps:")
-        if any("ANTHROPIC_API_KEY" in e for e in result.errors):
-            print("   1. Set ANTHROPIC_API_KEY in your .env file")
+        if any("OMP runtime" in e for e in result.errors):
+            print("   1. Install OMP or set OMP_PATH in your .env file")
         if any("GITHUB_PAT" in e for e in result.errors):
             print("   2. Set GITHUB_PAT in your .env file")
         if any("GitHub CLI" in e for e in result.errors):

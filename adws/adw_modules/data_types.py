@@ -1,4 +1,4 @@
-"""Data types for GitHub API responses and Claude Code agent."""
+"""Data types for GitHub API responses and ADW agent execution."""
 
 from datetime import datetime
 from typing import Optional, List, Literal
@@ -6,11 +6,11 @@ from pydantic import BaseModel, Field
 from enum import Enum
 
 
-# Retry codes for Claude Code execution errors
+# Retry codes for agent execution errors
 class RetryCode(str, Enum):
     """Codes indicating different types of errors that may be retryable."""
 
-    CLAUDE_CODE_ERROR = "claude_code_error"  # General Claude Code CLI error
+    AGENT_RUNTIME_ERROR = "agent_runtime_error"  # General agent runtime error
     TIMEOUT_ERROR = "timeout_error"  # Command timed out
     EXECUTION_ERROR = "execution_error"  # Error during execution
     ERROR_DURING_EXECUTION = "error_during_execution"  # Agent encountered an error
@@ -18,7 +18,7 @@ class RetryCode(str, Enum):
 
 
 # Supported slash commands for issue classification
-# These should align with your custom slash commands in .claude/commands that you want to run
+# These should align with custom slash commands configured for the agent runtime
 IssueClassSlashCommand = Literal["/chore", "/bug", "/feature"]
 
 # Model set types for ADW workflows
@@ -145,19 +145,19 @@ class GitHubIssue(BaseModel):
 
 
 class AgentPromptRequest(BaseModel):
-    """Claude Code agent prompt configuration."""
+    """Agent prompt configuration for OMP-backed ADW execution."""
 
     prompt: str
     adw_id: str
     agent_name: str = "ops"
-    model: Literal["sonnet", "opus"] = "sonnet"
-    dangerously_skip_permissions: bool = False
+    model: Optional[str] = None
+    permission_mode: Literal["default", "write", "yolo"] = "write"
     output_file: str
     working_dir: Optional[str] = None
 
 
 class AgentPromptResponse(BaseModel):
-    """Claude Code agent response."""
+    """Agent response."""
 
     output: str
     success: bool
@@ -166,28 +166,14 @@ class AgentPromptResponse(BaseModel):
 
 
 class AgentTemplateRequest(BaseModel):
-    """Claude Code agent template execution request."""
+    """Agent template execution request."""
 
     agent_name: str
     slash_command: SlashCommand
     args: List[str]
     adw_id: str
-    model: Literal["sonnet", "opus"] = "sonnet"
+    model: Optional[str] = None
     working_dir: Optional[str] = None
-
-
-class ClaudeCodeResultMessage(BaseModel):
-    """Claude Code JSONL result message (last line)."""
-
-    type: str
-    subtype: str
-    is_error: bool
-    duration_ms: int
-    duration_api_ms: int
-    num_turns: int
-    result: str
-    session_id: str
-    total_cost_usd: float
 
 
 class TestResult(BaseModel):
@@ -274,11 +260,11 @@ class DocumentationResult(BaseModel):
 
 class ADWExtractionResult(BaseModel):
     """Result from extracting ADW information from text."""
-    
+
     workflow_command: Optional[str] = None  # e.g., "adw_plan_iso" (without slash)
     adw_id: Optional[str] = None  # 8-character ADW ID
     model_set: Optional[ModelSet] = "base"  # Model set to use, defaults to "base"
-    
+
     @property
     def has_workflow(self) -> bool:
         """Check if a workflow command was extracted."""

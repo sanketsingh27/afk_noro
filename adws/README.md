@@ -40,8 +40,16 @@ ADW uses persistent state files (`agents/{adw_id}/adw_state.json`) to:
 
 ```bash
 export GITHUB_REPO_URL="https://github.com/owner/repository"
-export ANTHROPIC_API_KEY="sk-ant-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-export CLAUDE_CODE_PATH="/path/to/claude"  # Optional, defaults to "claude"
+export OMP_PATH="omp"  # Optional, defaults to "omp"
+
+# Preferred: authenticate Codex through OMP. ADW can also use this token directly:
+export OPENAI_CODEX_OAUTH_TOKEN="..."  # Optional when OMP already has Codex auth
+
+# Optional fallback providers, only if your OMP profile uses them:
+export OPENAI_API_KEY="sk-..."
+export ANTHROPIC_API_KEY="sk-ant-..."
+export OPENROUTER_API_KEY="sk-or-..."
+
 export GITHUB_PAT="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"  # Optional, only if using different account than 'gh auth login'
 ```
 
@@ -53,8 +61,8 @@ brew install gh              # macOS
 # or: sudo apt install gh    # Ubuntu/Debian
 # or: winget install --id GitHub.cli  # Windows
 
-# Claude Code CLI
-# Follow instructions at https://docs.anthropic.com/en/docs/claude-code
+# OMP CLI with Codex auth
+# Install OMP so `omp` is on PATH, then authenticate Codex through OMP.
 
 # Python dependency manager (uv)
 curl -LsSf https://astral.sh/uv/install.sh | sh  # macOS/Linux
@@ -586,14 +594,14 @@ rm -rf trees/abc12345
 
 ### Environment Issues
 ```bash
-# Check required variables
-env | grep -E "(GITHUB|ANTHROPIC|CLAUDE)"
+# Check configured environment variables
+env | grep -E "(GITHUB|OMP|OPENAI|ANTHROPIC|OPENROUTER)"
 
 # Verify GitHub auth
 gh auth status
 
-# Test Claude Code
-claude --version
+# Test OMP
+${OMP_PATH:-omp} models
 ```
 
 ### Common Errors
@@ -643,51 +651,58 @@ Each workflow run gets a unique 8-character ID (e.g., `a1b2c3d4`) that appears i
 
 ### Model Selection
 
-ADW supports dynamic model selection based on workflow complexity. Users can specify whether to use a "base" model set (optimized for speed and cost) or a "heavy" model set (optimized for complex tasks).
+ADW supports dynamic model selection based on workflow complexity. Users can specify whether to use a "base" model set (optimized for speed and cost) or a "heavy" model set (optimized for complex tasks). ADW sends those model-set choices to OMP as model selectors.
 
 #### How to Specify Model Set
 
 Include `model_set base` or `model_set heavy` in your GitHub issue or comment:
 
 ```
-Title: Add export functionality  
+Title: Add export functionality
 Body: Please add the ability to export data to CSV.
 Include workflow: adw_plan_build_iso model_set heavy
 ```
 
 If not specified, the system defaults to "base".
 
-#### Model Mapping
+#### OMP Profile Mapping
 
-Each slash command has a configured model for both base and heavy sets:
+Model values are OMP selectors. Verify the exact available IDs with:
 
-```python
-SLASH_COMMAND_MODEL_MAP = {
-    "/implement": {"base": "sonnet", "heavy": "opus"},
-    "/review": {"base": "sonnet", "heavy": "opus"},
-    "/classify_issue": {"base": "sonnet", "heavy": "sonnet"},
-    # ... etc
-}
+```bash
+${OMP_PATH:-omp} models
 ```
 
-#### Commands Using Opus in Heavy Mode
+ADW maps `model_set base` and `model_set heavy` through `adws/adw_model_profiles.yml`:
 
-The following commands switch to Opus when using the heavy model set:
-- `/implement` - Complex implementation tasks
-- `/resolve_failed_test` - Debugging test failures
-- `/resolve_failed_e2e_test` - Debugging E2E test failures
-- `/document` - Documentation generation
-- `/chore`, `/bug`, `/feature` - Issue-specific implementations
-- `/patch` - Creating patches for changes
+```yaml
+default_profile: base
+
+profiles:
+  fast:
+    model: openai-codex/gpt-5.5
+  base:
+    model: openai-codex/gpt-5.5
+  heavy:
+    model: openai-codex/gpt-5.5
+
+commands:
+  classify_issue: fast
+  implement: heavy
+  review: base
+  document: heavy
+```
+
+Use `openai-codex/gpt-5.5` as the current working Codex selector unless `omp models` shows a more appropriate project-approved ID.
 
 #### Model Selection Flow
 
 1. User triggers workflow with optional `model_set` parameter
-2. ADW extracts and stores model_set in state (defaults to "base")
-3. Each slash command execution:
-   - Loads state to get model_set
-   - Looks up appropriate model from SLASH_COMMAND_MODEL_MAP
-   - Executes with selected model
+2. ADW extracts and stores `model_set` in state (defaults to "base")
+3. Each agent execution:
+   - Loads state to get `model_set`
+   - Resolves the command to a profile in `adws/adw_model_profiles.yml`
+   - Sends the profile's OMP selector, such as `openai-codex/gpt-5.5`, to OMP
 
 #### Testing Model Selection
 
@@ -696,8 +711,8 @@ python adws/adw_tests/test_model_selection.py
 ```
 
 This verifies:
-- All commands have both base and heavy mappings
-- Model selection logic works correctly
+- Required OMP profiles are configured
+- Command-to-profile resolution returns valid OMP selectors
 - State persistence includes model_set
 - Default behavior when no state exists
 
@@ -708,7 +723,7 @@ The system uses a modular architecture optimized for isolated execution:
 - **Worktree Operations**: `worktree_ops.py` manages isolated environments
 - **Git Operations**: `git_ops.py` supports `cwd` parameter for worktree context
 - **Workflow Operations**: Core logic in `workflow_ops.py` with `working_dir` support
-- **Agent Integration**: `agent.py` executes Claude Code in worktree context
+- **Agent Integration**: `agent.py` executes OMP RPC agents in worktree context
 
 ### Workflow Output Structure
 
@@ -720,7 +735,7 @@ agents/
     ├── adw_state.json            # Persistent state file
     ├── {adw_id}_plan_spec.md     # Implementation plan
     ├── planner/                  # Planning agent output
-    │   └── raw_output.jsonl      # Claude Code session
+    │   └── raw_output.jsonl      # OMP RPC event log / agent output
     ├── implementor/              # Implementation agent output
     │   └── raw_output.jsonl
     ├── tester/                   # Test agent output
@@ -753,7 +768,7 @@ app_docs/                         # Generated documentation
 ### Core Components
 
 #### Modules
-- `adw_modules/agent.py` - Claude Code CLI integration with worktree support
+- `adw_modules/agent.py` - OMP RPC agent integration with worktree support
 - `adw_modules/data_types.py` - Pydantic models including worktree fields
 - `adw_modules/github.py` - GitHub API operations
 - `adw_modules/git_ops.py` - Git operations with `cwd` parameter support

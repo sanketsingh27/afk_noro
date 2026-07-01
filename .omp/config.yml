@@ -1,0 +1,11 @@
+modelRoles:
+  default: openai-codex/gpt-5.5
+  smol: openai-codex/gpt-5.5
+  slow: openai-codex/gpt-5.5
+  plan: openai-codex/gpt-5.5
+  task: openai-codex/gpt-5.5
+
+tools:
+  approvalMode: write
+  bash:
+    approval: prompt

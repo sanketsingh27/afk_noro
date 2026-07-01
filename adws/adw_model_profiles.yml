@@ -1,0 +1,33 @@
+default_profile: base
+
+# Model values are OMP selectors. Verify exact model ids with `omp models`.
+# This project intentionally prefers Codex-auth models and should not require OPENAI_API_KEY.
+profiles:
+  fast:
+    model: openai-codex/gpt-5.5
+  base:
+    model: openai-codex/gpt-5.5
+  heavy:
+    model: openai-codex/gpt-5.5
+
+commands:
+  classify_adw: fast
+  classify_issue: fast
+  generate_branch_name: fast
+  commit: fast
+  pull_request: base
+  install_worktree: base
+  track_agentic_kpis: fast
+
+  chore: heavy
+  bug: heavy
+  feature: heavy
+  patch: heavy
+  implement: heavy
+  resolve_failed_test: heavy
+  resolve_failed_e2e_test: heavy
+  document: heavy
+
+  test: base
+  test_e2e: base
+  review: base
